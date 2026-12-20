@@ -126,3 +126,9 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# bot data: per-server settings and the learned PluralKit user list
+server_settings.json
+server_settings.backup.json
+settings_log.txt
+pluralkit_users.jsonuser_settings.json
