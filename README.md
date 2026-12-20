@@ -199,15 +199,6 @@ You should see `Logged in as …` and then `Epilepsy Guard is online.` Slash com
 
 **On Windows**, double-click [start_bot.bat](start_bot.bat). It runs the bot from the `.venv` folder and restarts it 30 seconds after any crash. Close the window to stop it.
 
-**On Heroku**, the [Procfile](Procfile) runs the bot as a `worker`:
-
-```bash
-heroku ps:scale worker=1   # start
-heroku ps:scale worker=0   # stop
-```
-
-Heroku's disk is wiped on every restart, so server settings, the log and the PluralKit list are lost there. Run the bot on a machine with a lasting disk if you need to keep them.
-
 **Run only one copy at a time.** Two copies would both check every GIF, and an older copy can remove GIFs the newer one would allow.
 
 ## Files the bot creates
