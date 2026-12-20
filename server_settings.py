@@ -98,3 +98,28 @@ def log_bypass_post(guild_id, user_name, user_id, url):
     with _lock:
         _log('BYPASS server={0} user={1} ({2}) posted {3}'.format(
             guild_id, user_name, user_id, url))
+
+
+# Personal choices of each member (not per server), kept in user_settings.json.
+USER_FILE = os.path.join(HERE, 'user_settings.json')
+
+
+def _load_users():
+    try:
+        with open(USER_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def wants_reply_notifications(user_id):
+    '''False if the member turned off notifications about replies to their GIF posts.'''
+    return _load_users().get(str(user_id), {}).get('reply_notifications', True)
+
+
+def set_reply_notifications(user_id, on):
+    with _lock:
+        data = _load_users()
+        data.setdefault(str(user_id), {})['reply_notifications'] = on
+        with open(USER_FILE, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2)

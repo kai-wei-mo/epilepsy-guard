@@ -49,7 +49,22 @@ To keep the bot's computer safe, it only ever downloads from these sites, only o
 
 ## Commands
 
-Every command works as a slash command (type `/` in Discord) and as an older dot command (`.guardset` …). Anyone can **view** the settings; **changing** them needs the **Manage Server** permission. Settings are kept per server.
+Type `/` in Discord to see the commands. Answers come as coloured boxes: green for good news, red for problems, yellow for warnings, blue for information.
+
+### `/guard`: for everyone
+
+Only the person who uses these sees the answer.
+
+| Command | What it does |
+|---|---|
+| `/guard help` | What the bot does, what its messages mean, and how to reply to GIF posts. |
+| `/guard limits` | This server's flash limits in plain words, next to the WCAG guideline. |
+| `/guard check gif:<file>` or `/guard check link:<link>` | Tests a GIF before you post it: ✅ safe, ⛔ would be removed, or ⚠️ couldn't be checked. Once every 10 seconds per person. Klipy links can't be tested this way. |
+| `/guard replies on` / `off` | Turns notifications about replies to your GIF posts on or off, in every server. With them off, people can still reply, but you aren't pinged or messaged. |
+
+### Moderator commands
+
+`/guardset` and `/guardbypass` only appear in the `/` menu for members with the **Manage Server** permission. Server owners can change who sees them in **Server Settings → Integrations → Epilepsy Guard**. They also work as older dot commands (`.guardset` …), and changing anything always needs Manage Server. Settings are kept per server, and changes are announced publicly in the channel with who made them.
 
 ### `/guardset`: flash limits
 
@@ -210,6 +225,7 @@ These are created next to the code, hold your server's data, and are in `.gitign
 | `server_settings.json` | Each server's flash limits and bypass ranks. |
 | `settings_log.txt` | Every settings change (who, when, old → new value), and every GIF posted by a bypass rank. |
 | `pluralkit_users.json` | Account IDs seen posting through PluralKit (see [PluralKit support](#pluralkit-support)). |
+| `user_settings.json` | Members' own choices, such as reply notifications turned off with `/guard replies`. |
 
 ## Troubleshooting
 

@@ -1,11 +1,13 @@
 import asyncio
 import re
+from io import BytesIO
 import time
 import discord
 from discord import app_commands
 from discord.ext import commands
 from main import isMalicious
-from gif_links import findGifLinks, fetchGif, needsPreview
+from urllib.parse import urlsplit
+from gif_links import findGifLinks, fetchGif, needsPreview, DISCORD_HOSTS
 import server_settings
 import pluralkit
 from secret import CLIENT_SECRET
@@ -24,6 +26,32 @@ async def on_ready():
         await client.tree.sync(guild=guild)
     print("Epilepsy Guard is online.")
 
+@client.event
+async def on_command_error(ctx, error):
+    # messages that just start with "." (like "...no,") aren't commands: ignore them quietly
+    if isinstance(error, commands.CommandNotFound):
+        return
+    raise error
+
+
+async def refreshDiscordLinks(links):
+    '''Fresh, signed copies of Discord file links.
+
+    Discord file links only work with a signature on the end (?ex=...&is=...&hm=...),
+    which runs out after about a day. Links pasted without it, or with an old one,
+    give 404 to everyone but Discord's own app, so ask Discord for a working copy.'''
+    old = [link for link in links if urlsplit(link).hostname in DISCORD_HOSTS]
+    if not old:
+        return {}
+    try:
+        answer = await client.http.request(discord.http.Route('POST', '/attachments/refresh-urls'),
+                                           json={'attachment_urls': old})
+    except discord.HTTPException as error:
+        print('Could not refresh Discord links: {0!r}'.format(error))
+        return {}
+    return {pair['original']: pair['refreshed'] for pair in answer.get('refreshed_urls', [])}
+
+
 async def getPreviews(message, links):
     '''Map each link to the animated preview Discord made for it.'''
     previews = {}
@@ -39,77 +67,221 @@ async def getPreviews(message, links):
     return previews
 
 # Slash commands: they show up when you type / in Discord.
+# Every answer is a coloured box, matching the bot's GIF reposts.
+GOOD, BAD, WARN, INFO = 0x77dd76, 0xff6962, 0xf1c40f, 0x5865f2
+
+
+def _box(title, text=None, colour=INFO):
+    e = discord.Embed(title=title, description=text, color=colour)
+    e.set_footer(text='Epilepsy Guard \u2022 /guard help')
+    return e
+
+
+def _limit_fields(e, settings):
+    '''The two flash limits as side-by-side boxes, with the WCAG guideline for comparison.'''
+    changes, cells = settings['changes_per_second'], settings['flashing_cells']
+    e.add_field(name='\u26A1 Flash speed', value='**{0}** changes a second\n({1:g} flashes)'.format(
+        changes, changes / 2))
+    e.add_field(name='\U0001F532 Flash area', value='**{0}** of 64 sections\n({1:g}% of the picture)'.format(
+        cells, cells / 64 * 100))
+    e.add_field(name='\U0001F4CF WCAG guideline', value='6 changes a second\n16 sections (25%)')
+    return e
+
+
+# Moderator commands: Discord only shows them to members with Manage Server.
+# (Server owners can change who sees them in Server Settings > Integrations.)
 # Changing settings needs Manage Server, and it is checked in the code too.
+MODERATORS = discord.Permissions(manage_guild=True)
 guardset_group = app_commands.Group(name='guardset', description="View or change this server's flash limits",
-                                    guild_only=True)
+                                    guild_only=True, default_permissions=MODERATORS)
 guardbypass_group = app_commands.Group(name='guardbypass', description='Ranks that skip the flash check',
-                                       guild_only=True)
+                                       guild_only=True, default_permissions=MODERATORS)
 
 
-def _no_permission():
-    return 'You need the Manage Server permission to change this.'
+async def _no_permission(interaction):
+    await interaction.response.send_message(embed=_box(
+        '\U0001F512 Moderators only', 'You need the **Manage Server** permission to change this.', BAD),
+        ephemeral=True)
 
 
 @guardset_group.command(name='view', description="Show this server's flash limits")
 async def slash_view(interaction: discord.Interaction):
-    current = server_settings.get(interaction.guild.id)
-    await interaction.response.send_message(
-        'Flash limits for this server:\n'
-        '\u2022 changes per second (WCAG = 6, allowed 3\u201310): {0}\n'
-        '\u2022 grid cells (WCAG = 16, allowed 8\u201316): {1}'.format(
-            current['changes_per_second'], current['flashing_cells']))
+    e = _box('\u2699\uFE0F Flash limits for this server',
+             'A GIF is removed when enough of the picture flashes faster than this. Lower numbers are stricter.\n'
+             'Change them with `/guardset changes` (3\u201310) and `/guardset cells` (8\u201316).')
+    await interaction.response.send_message(embed=_limit_fields(e, server_settings.get(interaction.guild.id)))
+
+
+async def _changed(interaction, name, setting, value):
+    if not interaction.user.guild_permissions.manage_guild:
+        await _no_permission(interaction)
+        return
+    old = server_settings.set_value(interaction.guild.id, setting, value,
+                                    interaction.user.display_name, interaction.user.id)
+    stricter = value < old
+    e = _box('\u2699\uFE0F {0} changed'.format(name),
+             '**{0}** \u2192 **{1}**{2}'.format(old, value, '' if old == value else
+                                                 ' (stricter)' if stricter else ' (less strict)'), GOOD)
+    e.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+    await interaction.response.send_message(embed=_limit_fields(e, server_settings.get(interaction.guild.id)))
 
 
 @guardset_group.command(name='changes', description='Flashes per second allowed (WCAG = 6, range 3 to 10)')
+@app_commands.describe(value='Brightness changes a second allowed. Lower is stricter. WCAG = 6')
 async def slash_changes(interaction: discord.Interaction, value: app_commands.Range[int, 3, 10]):
-    if not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(_no_permission(), ephemeral=True)
-        return
-    old = server_settings.set_value(interaction.guild.id, 'changes_per_second', value,
-                                    interaction.user.display_name, interaction.user.id)
-    await interaction.response.send_message('Changed changes per second from {0} to {1}.'.format(old, value))
+    await _changed(interaction, 'Flash speed', 'changes_per_second', value)
 
 
 @guardset_group.command(name='cells', description='Grid cells that must flash (WCAG = 16, range 8 to 16)')
+@app_commands.describe(value='Sections of 64 that must flash. Lower is stricter. WCAG = 16')
 async def slash_cells(interaction: discord.Interaction, value: app_commands.Range[int, 8, 16]):
-    if not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(_no_permission(), ephemeral=True)
-        return
-    old = server_settings.set_value(interaction.guild.id, 'flashing_cells', value,
-                                    interaction.user.display_name, interaction.user.id)
-    await interaction.response.send_message('Changed grid cells from {0} to {1}.'.format(old, value))
+    await _changed(interaction, 'Flash area', 'flashing_cells', value)
+
+
+def _bypass_box(guild, title, colour=INFO):
+    ids = server_settings.get_bypass_roles(guild.id)
+    roles = [r.mention for r in guild.roles if r.id in ids]  # mentions in a box don't ping
+    return _box(title, 'Members with these ranks post GIFs **without a check**. Each one is logged.\n\n' +
+                ('\n'.join('\u2022 ' + r for r in roles) if roles else '*No ranks yet.*'), colour)
 
 
 @guardbypass_group.command(name='list', description='Show ranks that skip the flash check')
 async def slash_bypass_list(interaction: discord.Interaction):
-    ids = server_settings.get_bypass_roles(interaction.guild.id)
-    names = [r.name for r in interaction.guild.roles if r.id in ids]
-    await interaction.response.send_message('Ranks that skip the flash check: {0}'.format(
-        ', '.join(names) if names else 'none'))
+    await interaction.response.send_message(embed=_bypass_box(interaction.guild, '\U0001F6E1\uFE0F Bypass ranks'))
+
+
+async def _bypass_change(interaction, role, add):
+    if not interaction.user.guild_permissions.manage_guild:
+        await _no_permission(interaction)
+        return
+    server_settings.change_bypass_role(interaction.guild.id, role.id, add,
+                                       interaction.user.display_name, interaction.user.id)
+    e = _bypass_box(interaction.guild, '\U0001F6E1\uFE0F {0} {1} the bypass list'.format(
+        role.name, 'added to' if add else 'removed from'), WARN if add else GOOD)
+    e.set_author(name=interaction.user.display_name, icon_url=interaction.user.display_avatar.url)
+    await interaction.response.send_message(embed=e)
 
 
 @guardbypass_group.command(name='add', description='Let members with this rank skip the flash check')
 async def slash_bypass_add(interaction: discord.Interaction, role: discord.Role):
-    if not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(_no_permission(), ephemeral=True)
-        return
-    server_settings.change_bypass_role(interaction.guild.id, role.id, True,
-                                       interaction.user.display_name, interaction.user.id)
-    await interaction.response.send_message('{0} added to the flash check bypass list.'.format(role.name))
+    await _bypass_change(interaction, role, True)
 
 
 @guardbypass_group.command(name='remove', description='Stop this rank skipping the flash check')
 async def slash_bypass_remove(interaction: discord.Interaction, role: discord.Role):
-    if not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(_no_permission(), ephemeral=True)
-        return
-    server_settings.change_bypass_role(interaction.guild.id, role.id, False,
-                                       interaction.user.display_name, interaction.user.id)
-    await interaction.response.send_message('{0} removed from the flash check bypass list.'.format(role.name))
+    await _bypass_change(interaction, role, False)
 
 
 client.tree.add_command(guardset_group)
 client.tree.add_command(guardbypass_group)
+
+
+# Member commands: anyone can use them, and only the person who asked sees the answer.
+guard_group = app_commands.Group(name='guard', description='Epilepsy Guard: check GIFs and your reply settings')
+
+
+@guard_group.command(name='help', description='What this bot does and how to use it')
+async def slash_help(interaction: discord.Interaction):
+    e = _box('\U0001F6E1\uFE0F Epilepsy Guard',
+             'Every GIF posted here is checked for rapid flashing, to protect members with '
+             'photosensitive epilepsy. Your message is replaced by the bot\'s post.')
+    e.add_field(name='What you might see', inline=False, value=(
+        '\u2705 **GIF checked**: safe, reposted for everyone.\n'
+        '\u26D4 **Flashing GIF removed**: it flashed too fast. Please pick another.\n'
+        "\u26A0\uFE0F **GIF removed**: it couldn't be checked, so it was removed to be safe."))
+    e.add_field(name='Your commands', inline=False, value=(
+        '`/guard check`: test a GIF before you post it\n'
+        "`/guard limits`: this server's flash limits\n"
+        '`/guard replies`: turn reply notifications on or off'))
+    e.add_field(name='Replying to a GIF post', inline=False, value=(
+        "Use the \u21A9\uFE0F **Reply** button under the bot's post, or Discord's own Reply on it. "
+        'The poster is notified either way.'))
+    e.add_field(name='PluralKit', inline=False, value='Supported: your member name is shown, never your account.')
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@guard_group.command(name='limits', description="This server's flash limits")
+@app_commands.guild_only()
+async def slash_limits(interaction: discord.Interaction):
+    e = _box('\u2699\uFE0F Flash limits here',
+             'A GIF is removed when enough of the picture flashes faster than this.')
+    await interaction.response.send_message(embed=_limit_fields(e, server_settings.get(interaction.guild.id)),
+                                            ephemeral=True)
+
+
+@guard_group.command(name='check', description='Test a GIF before posting it (only you see the result)')
+@app_commands.describe(gif='A GIF file to test', link='Or a GIF link (Tenor, GIPHY, Imgur, gifer, Discord)')
+@app_commands.checks.cooldown(1, 10)  # checks take a lot of work, so one every 10 seconds each
+async def slash_check(interaction: discord.Interaction, gif: discord.Attachment = None, link: str = None):
+    if (gif is None) == (link is None):
+        await interaction.response.send_message(embed=_box(
+            '\U0001F50D Nothing to check', 'Add **either** a GIF file **or** a link.', WARN), ephemeral=True)
+        return
+    # checking can take longer than Discord's 3 seconds, so say we're working on it
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    try:
+        if gif is not None:
+            if gif.size > 25 * 1024 * 1024:
+                raise ValueError('That file is over 25 MB.')
+            data = await gif.read()
+            if not data.startswith((b'GIF87a', b'GIF89a')):
+                raise ValueError("That file isn't a GIF.")
+        else:
+            found = findGifLinks(link.strip())
+            if not found:
+                raise ValueError("That isn't a link from a GIF site the bot can check.")
+            if needsPreview(found[0]):
+                raise ValueError("Klipy blocks the bot, so Klipy links are only checked when posted.")
+            fresh = await refreshDiscordLinks(found[:1])
+            _, data = await asyncio.to_thread(fetchGif, fresh.get(found[0], found[0]))
+        settings = server_settings.get(interaction.guild.id if interaction.guild else None)
+        malicious = await asyncio.to_thread(isMalicious, data, settings)
+    except Exception as error:
+        reason = str(error) if isinstance(error, ValueError) else 'It failed to download.'
+        await interaction.followup.send(embed=_box(
+            "\u26A0\uFE0F Couldn't check this GIF",
+            '{0}\nIf you post it, it may be removed to be safe.'.format(reason), WARN), ephemeral=True)
+        return
+    if malicious:
+        await interaction.followup.send(embed=_box(
+            '\u26D4 This GIF flashes too fast',
+            'It would be removed if posted. Please choose a different one.', BAD), ephemeral=True)
+    else:
+        await interaction.followup.send(embed=_box(
+            '\u2705 Safe to post',
+            "No dangerous flashing found with this server's limits. It will be reposted as checked.", GOOD),
+            ephemeral=True)
+
+
+@guard_group.command(name='replies', description='Turn notifications about replies to your GIF posts on or off')
+@app_commands.describe(notifications='on: get an @mention or DM when someone replies. off: no notifications.')
+@app_commands.choices(notifications=[app_commands.Choice(name='on', value='on'),
+                                     app_commands.Choice(name='off', value='off')])
+async def slash_replies(interaction: discord.Interaction, notifications: app_commands.Choice[str]):
+    on = notifications.value == 'on'
+    server_settings.set_reply_notifications(interaction.user.id, on)
+    if on:
+        e = _box('\U0001F514 Reply notifications on',
+                 "You'll get an @mention (or a DM, for PluralKit posts) when someone replies to your GIF posts.",
+                 GOOD)
+    else:
+        e = _box('\U0001F515 Reply notifications off',
+                 "People can still reply to your GIF posts, but you won't be pinged or messaged.\n"
+                 'This covers every server. Turn them back on with `/guard replies on`.', INFO)
+    await interaction.response.send_message(embed=e, ephemeral=True)
+
+
+@slash_check.error
+async def slash_check_error(interaction: discord.Interaction, error):
+    if isinstance(error, app_commands.CommandOnCooldown):
+        await interaction.response.send_message(embed=_box(
+            '\u23F3 One moment', 'Please wait {0:.0f} seconds before checking another GIF.'.format(
+                error.retry_after + 0.5), WARN), ephemeral=True)
+    else:
+        raise error
+
+
+client.tree.add_command(guard_group)
 
 
 # Reply button on the bot's reposts. The original message is gone, so Discord's own
@@ -180,30 +352,37 @@ class ReplyModal(discord.ui.Modal, title='Reply to this GIF post'):
         self.add_item(self.text)
 
     async def on_submit(self, interaction: discord.Interaction):
+        # Discord needs an answer within 3 seconds, and posting plus DMing the poster can take
+        # longer, so answer now ("thinking", seen only by the replier) and follow up after.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         if not _can_reply(interaction):  # muted while the form was open
-            await interaction.response.send_message(CANT_REPLY, ephemeral=True)
+            await interaction.followup.send(CANT_REPLY, ephemeral=True)
             return
         wait = await _slowmode_wait(interaction)
         if wait:
-            await interaction.response.send_message(_slowmode_message(wait), ephemeral=True)
+            await interaction.followup.send(_slowmode_message(wait), ephemeral=True)
             return
         _last_reply[(interaction.user.id, interaction.channel.id)] = time.monotonic()
         name = _poster_name(self.post)
         replier = discord.utils.escape_markdown(self.name.value.strip() or interaction.user.display_name)
         quote = '> ' + self.text.value.replace('\n', '\n> ')
 
+        notify = server_settings.wants_reply_notifications(self.user_id)
         if self.pluralkit_post:
             target = '**{0}**'.format(discord.utils.escape_markdown(name)) if name else 'this GIF post'
             mentions = discord.AllowedMentions.none()
         else:
+            # shows their name either way; only pings if they want notifications
             target = '<@{0}>'.format(self.user_id)
-            mentions = discord.AllowedMentions(users=[discord.Object(self.user_id)],
-                                               everyone=False, roles=False)
+            mentions = (discord.AllowedMentions(users=[discord.Object(self.user_id)], everyone=False, roles=False)
+                        if notify else discord.AllowedMentions.none())
         reply = await interaction.channel.send('**{0}** replied to {1}:\n{2}'.format(replier, target, quote),
                                                reference=self.post, allowed_mentions=mentions)
 
         notified = ''
-        if self.pluralkit_post:
+        if not notify:
+            notified = ' They have reply notifications turned off.'
+        elif self.pluralkit_post:
             try:
                 user = await client.fetch_user(self.user_id)
                 await user.send('**{0}** replied to your GIF post{1}: {2}'.format(
@@ -212,7 +391,7 @@ class ReplyModal(discord.ui.Modal, title='Reply to this GIF post'):
                 notified = ' They were sent a private notification.'
             except discord.HTTPException:
                 notified = " They couldn't be notified privately (their DMs may be closed)."
-        await interaction.response.send_message('Reply posted.' + notified, ephemeral=True)
+        await interaction.followup.send('Reply posted.' + notified, ephemeral=True)
 
 
 class ReplyButton(discord.ui.DynamicItem[discord.ui.Button], template=r'eg-reply:(?P<user>\d+):(?P<pk>[01])'):
@@ -296,6 +475,8 @@ async def notify_reply(message):
         link = 'https://discord.com/channels/{0}/{1}/{2}'.format(info['guild'], info['channel'], info['id'])
     if message.author.id == poster_id:
         return  # replying to their own post
+    if not server_settings.wants_reply_notifications(poster_id):
+        return  # they turned notifications off with /guard replies
 
     replier = discord.utils.escape_markdown(replier)
     if pluralkit_post:
@@ -397,7 +578,8 @@ async def on_message(message):
         _background.add(task)
         task.add_done_callback(_background.discard)
 
-    uploads = [a.proxy_url for a in message.attachments if a.filename.lower().endswith('.gif')] # proxy temporarily persists after deletion
+    upload_files = {a.proxy_url: a for a in message.attachments if a.filename.lower().endswith('.gif')}
+    uploads = list(upload_files)
     links = findGifLinks(message.content)
     if not uploads and not links:
         if message.webhook_id and message.guild:
@@ -440,6 +622,7 @@ async def on_message(message):
         return
 
     previews = await getPreviews(message, [link for link in links if needsPreview(link)])
+    fresh = await refreshDiscordLinks(links)
     settings = server_settings.get(guild_id)
 
     results = []
@@ -447,14 +630,15 @@ async def on_message(message):
         try:
             # run in a thread so the bot stays responsive during slow checks
             if url in links:
-                gif_url, data = await asyncio.to_thread(fetchGif, url, previews.get(url))
+                gif_url, data = await asyncio.to_thread(fetchGif, fresh.get(url, url), previews.get(url))
             else:
-                gif_url, data = url, url
+                # read the file now: Discord deletes it along with the message
+                gif_url, data = url, await upload_files[url].read()
             verdict = await asyncio.to_thread(isMalicious, data, settings)
-            results.append((gif_url, verdict, False))
+            results.append((gif_url, verdict, False, data))
         except Exception as error:
             print('Could not check {0}: {1!r}'.format(url, error))
-            results.append((None, None, False))
+            results.append((None, None, False, None))
 
     # delete only after the checks: Discord removes attachment files with the message,
     # so the GIFs above must be downloaded first
@@ -479,8 +663,10 @@ async def on_message(message):
     view = _reply_view(poster_id, pk is not None or hide_account)
     quote = '> ' + text[:1500].replace('\n', '\n> ') if text else ''
 
-    for source, (gif_url, malicious, bypassed) in zip(uploads + links, results):
+    size_limit = message.guild.filesize_limit if message.guild else 10 * 1024 * 1024
+    for source, (gif_url, malicious, bypassed, data) in zip(uploads + links, results):
         # every reply is a box with the same layout: who, heading, details
+        file = discord.utils.MISSING
         if malicious is False:
             if source in links and (bypassed or 'tenor.com' in gif_url):
                 # Tenor GIFs don't load inside a box, so post a hidden link instead
@@ -497,7 +683,14 @@ async def on_message(message):
                                   description=quote, color=0xf1c40f)
             else:
                 e = discord.Embed(title='\u2705 GIF checked', description=quote, color=0x77dd76)
-            e.set_image(url=gif_url)
+            on_discord = source in upload_files or urlsplit(gif_url).hostname in DISCORD_HOSTS
+            if on_discord and data and len(data) <= size_limit:
+                # A Discord file disappears when its message is deleted (and its link stops
+                # working after a day), so attach the bot's own copy of the checked GIF.
+                file = discord.File(BytesIO(data), filename='checked.gif')
+                e.set_image(url='attachment://checked.gif')
+            else:
+                e.set_image(url=gif_url)
         else:
             if malicious:
                 title = '\u26D4 Flashing GIF removed'
@@ -512,7 +705,7 @@ async def on_message(message):
         if name:
             e.set_author(name=name, icon_url=message.author.display_avatar.url)
 
-        await message.channel.send(embed=e, view=view)
+        await message.channel.send(embed=e, view=view, file=file)
 
 
 client.run(CLIENT_SECRET)
