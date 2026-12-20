@@ -1,8 +1,18 @@
+import requests
+
 from extract import getDeltas
+from flash import isFlashing
 import config
 
-def isMalicious(url):
-    deltas = getDeltas(url)
+def isMalicious(source, settings=None):
+    # source is either a URL or the already downloaded bytes of a GIF
+    # settings holds the flash limits for this server (see server_settings.py)
+    settings = settings or {}
+    data = source if isinstance(source, bytes) else requests.get(source, timeout=10).content
+    if isFlashing(data, **settings):
+        return True
+
+    deltas = getDeltas(data)
     length = len(deltas)
 
     if length == 1:

@@ -1,5 +1,5 @@
 import os
-from PIL import Image
+from PIL import Image, ImageChops, ImageStat
 import requests
 from io import BytesIO
 
@@ -38,18 +38,10 @@ def getFrames(im):
     '''
     mode = analyseImage(im)['mode']
 
-    p = im.getpalette()
     last_frame = im.convert('RGBA')
 
     try:
         while True:
-            '''
-            If the GIF uses local colour tables, each frame will have its own palette.
-            If not, we need to apply the global palette to the new frame.
-            '''
-            if not im.getpalette():
-                im.putpalette(p)
-
             new_frame = Image.new('RGBA', im.size)
 
             '''
@@ -68,9 +60,10 @@ def getFrames(im):
         pass
 
 
-def getDeltas(url):
-    response = requests.get(url)
-    im = Image.open(BytesIO(response.content))
+def getDeltas(source):
+    # source is either a URL or the already downloaded bytes of a GIF
+    data = source if isinstance(source, bytes) else requests.get(source).content
+    im = Image.open(BytesIO(data))
 
     prevFrame = ''
     deltas = []
@@ -83,12 +76,8 @@ def getDeltas(url):
         assert prevFrame.mode == frame.mode, "Different kinds of images."
         assert prevFrame.size == frame.size, "Different sizes."
 
-        pairs = zip(prevFrame.getdata(), frame.getdata())
-        if len(prevFrame.getbands()) == 1:
-            # for gray-scale jpegs
-            dif = sum(abs(p1-p2) for p1,p2 in pairs)
-        else:
-            dif = sum(abs(c1-c2) for p1,p2 in pairs for c1,c2 in zip(p1,p2))
+        # total difference over all pixels and channels, done inside Pillow for speed
+        dif = sum(ImageStat.Stat(ImageChops.difference(prevFrame, frame)).sum)
 
         ncomponents = prevFrame.size[0] * prevFrame.size[1] * 3
         deltas.append((dif / 255.0 * 100) / ncomponents)
