@@ -441,13 +441,38 @@ client.add_dynamic_items(ReplyButton)
 _background = set()  # keeps reply tasks alive until they finish
 
 
-async def notify_reply(message):
-    '''Someone used Discord's own reply on a repost. Discord only pings the bot for that,
-    so tell the GIF poster, the same way the Reply button does.'''
+def _in_background(coroutine):
+    task = asyncio.create_task(coroutine)
+    _background.add(task)
+    task.add_done_callback(_background.discard)
+
+
+def _replied_to(message, pk):
+    '''The message this one replies to, or None, so the repost can reply to it too.
+
+    PluralKit's copies can't be real replies: PluralKit adds a box with a link instead.'''
+    if message.type == discord.MessageType.reply and message.reference:
+        return message.reference
+    if pk:
+        for embed in message.embeds:
+            if not (embed.author.name or '').endswith('\u2004\u21a9\ufe0f'):
+                continue
+            match = re.search(r'/channels/\d+/(\d+)/(\d+)', embed.description or '')
+            if match and int(match[1]) == message.channel.id:
+                return discord.MessageReference(message_id=int(match[2]), channel_id=int(match[1]))
+    return None
+
+
+async def notify_reply(message, reference, link=None, replier_id=None):
+    '''Someone replied to a repost. Discord only pings the bot for that,
+    so tell the GIF poster, the same way the Reply button does.
+
+    link is given when the reply has already been dealt with (a reposted GIF),
+    otherwise the message itself is linked, after giving PluralKit time to proxy it.'''
     try:
-        post = message.reference.resolved
+        post = reference.resolved
         if not isinstance(post, discord.Message):
-            post = await message.channel.fetch_message(message.reference.message_id)
+            post = await message.channel.fetch_message(reference.message_id)
     except discord.HTTPException:
         return
     if post.author != client.user:
@@ -464,8 +489,8 @@ async def notify_reply(message):
 
     # a known PluralKit user's account name is never shown, even if they didn't proxy
     replier = 'Someone' if pluralkit.is_known(message.author.id) else message.author.display_name
-    link = message.jump_url
-    if await pluralkit.uses_pluralkit(message.author.id) and await pluralkit.was_proxied(message):
+    if link is None and await pluralkit.uses_pluralkit(message.author.id) \
+            and await pluralkit.was_proxied(message):
         # PluralKit reposted the reply under a member's name: use that, never the account
         info = await pluralkit.lookup_message(message.id)
         if not info:
@@ -473,11 +498,12 @@ async def notify_reply(message):
         member = info.get('member') or {}
         replier = member.get('display_name') or member.get('name') or 'A PluralKit member'
         link = 'https://discord.com/channels/{0}/{1}/{2}'.format(info['guild'], info['channel'], info['id'])
-    if message.author.id == poster_id:
+    if (replier_id or message.author.id) == poster_id:
         return  # replying to their own post
     if not server_settings.wants_reply_notifications(poster_id):
         return  # they turned notifications off with /guard replies
 
+    link = link or message.jump_url
     replier = discord.utils.escape_markdown(replier)
     if pluralkit_post:
         name = _poster_name(post)
@@ -572,21 +598,16 @@ async def on_message(message):
     # the custom handler below means commands like .guardset need this call
     await client.process_commands(message)
 
-    if message.reference and not message.webhook_id:
-        # runs alongside the GIF check, as it may wait for PluralKit
-        task = asyncio.create_task(notify_reply(message))
-        _background.add(task)
-        task.add_done_callback(_background.discard)
-
     upload_files = {a.proxy_url: a for a in message.attachments if a.filename.lower().endswith('.gif')}
     uploads = list(upload_files)
     links = findGifLinks(message.content)
     if not uploads and not links:
+        if message.reference and not message.webhook_id:
+            # runs in the background, as it may wait for PluralKit
+            _in_background(notify_reply(message, message.reference))
         if message.webhook_id and message.guild:
             # learn who uses PluralKit from every proxied message, so they're protected later
-            task = asyncio.create_task(pluralkit.learn_from(message))
-            _background.add(task)
-            task.add_done_callback(_background.discard)
+            _in_background(pluralkit.learn_from(message))
         return
 
     # PluralKit (see pluralkit.py): the account that really posted, and whether it was proxied
@@ -611,6 +632,13 @@ async def on_message(message):
             return
     poster_id = poster.id if poster else None
 
+    reference = _replied_to(message, pk)
+
+    def tell_poster(link):
+        # a GIF can itself be a reply to a repost, so that poster hears about it too
+        if reference:
+            _in_background(notify_reply(message, reference, link, poster_id))
+
     guild_id = message.guild.id if message.guild else None
     bypass_ids = server_settings.get_bypass_roles(guild_id)
     if any(role.id in bypass_ids for role in getattr(poster, 'roles', [])):
@@ -619,6 +647,7 @@ async def on_message(message):
         for url in uploads + links:
             server_settings.log_bypass_post(guild_id, message.author.display_name,
                                             poster_id, url)
+        tell_poster(message.jump_url)
         return
 
     previews = await getPreviews(message, [link for link in links if needsPreview(link)])
@@ -647,6 +676,19 @@ async def on_message(message):
     except discord.NotFound:
         # already deleted, by a user or by another copy of the bot, so don't repost it
         return
+    except discord.Forbidden:
+        # without Manage Messages the original stays up, so reposting would only duplicate it
+        print('Cannot delete a message in #{0} ({1}): the bot needs the Manage Messages '
+              'permission there.'.format(getattr(message.channel, 'name', message.channel.id),
+                                         message.guild.name if message.guild else 'DM'))
+        try:
+            await message.reply('I checked this GIF but cannot remove it: I need the '
+                                '**Manage Messages** permission in this channel.',
+                                mention_author=False)
+        except discord.HTTPException:
+            pass
+        tell_poster(message.jump_url)
+        return
 
     # the reply shows safe GIFs itself, and unsafe links must never be reposted
     text = message.content
@@ -663,10 +705,22 @@ async def on_message(message):
     view = _reply_view(poster_id, pk is not None or hide_account)
     quote = '> ' + text[:1500].replace('\n', '\n> ') if text else ''
 
+    # if the GIF was sent as a reply, the repost replies to the same message
+    reply_to, ping = None, False
+    if reference:
+        reply_to = discord.MessageReference(message_id=reference.message_id, channel_id=message.channel.id,
+                                            fail_if_not_exists=False)  # still post if it's gone
+        # ping only if their reply did: deleting it takes the first ping away
+        target = reference.resolved
+        ping = isinstance(target, discord.Message) and target.author in message.mentions
+    first_post = None
+
     size_limit = message.guild.filesize_limit if message.guild else 10 * 1024 * 1024
     for source, (gif_url, malicious, bypassed, data) in zip(uploads + links, results):
         # every reply is a box with the same layout: who, heading, details
         file = discord.utils.MISSING
+        mentions = discord.AllowedMentions(everyone=False, users=False, roles=False,
+                                           replied_user=ping and first_post is None)
         if malicious is False:
             if source in links and (bypassed or 'tenor.com' in gif_url):
                 # Tenor GIFs don't load inside a box, so post a hidden link instead
@@ -675,8 +729,9 @@ async def on_message(message):
                 note = '**{0}({1})**'.format(label, source)
                 if name:
                     note += ' \u2022 ' + discord.utils.escape_markdown(name)
-                await message.channel.send('\n'.join(filter(None, [note, quote])), view=view,
-                                           allowed_mentions=discord.AllowedMentions.none())
+                sent = await message.channel.send('\n'.join(filter(None, [note, quote])), view=view,
+                                                  reference=reply_to, allowed_mentions=mentions)
+                first_post = first_post or sent
                 continue
             if bypassed:
                 e = discord.Embed(title='\u26A0\uFE0F GIF posted, not checked (rank bypass)',
@@ -705,7 +760,12 @@ async def on_message(message):
         if name:
             e.set_author(name=name, icon_url=message.author.display_avatar.url)
 
-        await message.channel.send(embed=e, view=view, file=file)
+        sent = await message.channel.send(embed=e, view=view, file=file,
+                                          reference=reply_to, allowed_mentions=mentions)
+        first_post = first_post or sent
+
+    if first_post:
+        tell_poster(first_post.jump_url)
 
 
 client.run(CLIENT_SECRET)

@@ -132,3 +132,6 @@ server_settings.json
 server_settings.backup.json
 settings_log.txt
 pluralkit_users.jsonuser_settings.json
+pluralkit_users.backup.json
+pluralkit_users.log
+pluralkit_users.json
